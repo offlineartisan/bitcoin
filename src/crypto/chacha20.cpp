@@ -9,9 +9,20 @@
 #include <crypto/chacha20.h>
 #include <support/cleanse.h>
 
+#ifdef ENABLE_AVX2
+#include <compat/cpuid.h> // IWYU pragma: keep
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cassert>
+
+#if defined(ENABLE_AVX2) && defined(HAVE_GETCPUID)
+namespace chacha20_avx2 {
+size_t Keystream(uint32_t state[12], std::byte* out, size_t blocks) noexcept;
+size_t Crypt(uint32_t state[12], const std::byte* in, std::byte* out, size_t blocks) noexcept;
+} // namespace chacha20_avx2
+#endif
 
 #define QUARTERROUND(a,b,c,d) \
   a += b; d = std::rotl(d ^ a, 16); \
@@ -56,16 +67,66 @@ void ChaCha20Aligned::Seek(Nonce96 nonce, uint32_t block_counter) noexcept
     input[11] = nonce.second >> 32;
 }
 
-inline void ChaCha20Aligned::Keystream(std::span<std::byte> output) noexcept
+namespace {
+
+#if defined(ENABLE_AVX2) && defined(HAVE_GETCPUID)
+/** Check whether the OS has enabled AVX registers (XMM and YMM state). */
+bool AVXEnabled() noexcept
+{
+    uint32_t a, d;
+    __asm__("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+    return (a & 6) == 6;
+}
+
+bool DetectAVX2() noexcept
+{
+    uint32_t eax, ebx, ecx, edx;
+    GetCPUID(0, 0, eax, ebx, ecx, edx);
+    if (eax < 7) return false;
+    GetCPUID(1, 0, eax, ebx, ecx, edx);
+    const bool have_osxsave = (ecx >> 27) & 1;
+    const bool have_avx = (ecx >> 28) & 1;
+    if (!have_osxsave || !have_avx || !AVXEnabled()) return false;
+    GetCPUID(7, 0, eax, ebx, ecx, edx);
+    return ((ebx >> 5) & 1) != 0;
+}
+
+inline bool HaveAVX2() noexcept
+{
+    static const bool have_avx2 = DetectAVX2();
+    return have_avx2;
+}
+#endif
+
+} // namespace
+
+void ChaCha20Aligned::Keystream(std::span<std::byte> output) noexcept
 {
     std::byte* c = output.data();
     size_t blocks = output.size() / BLOCKLEN;
     assert(blocks * BLOCKLEN == output.size());
 
+    if (!blocks) return;
+
+#if defined(ENABLE_AVX2) && defined(HAVE_GETCPUID)
+    if (blocks >= 2 && HaveAVX2()) {
+        while (blocks >= 2) {
+            const size_t done = chacha20_avx2::Keystream(input, c, blocks);
+            if (done == 0) {
+                Keystream(std::span{c, BLOCKLEN});
+                c += BLOCKLEN;
+                blocks -= 1;
+            } else {
+                c += done * BLOCKLEN;
+                blocks -= done;
+            }
+        }
+        if (!blocks) return;
+    }
+#endif
+
     uint32_t x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;
     uint32_t j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15;
-
-    if (!blocks) return;
 
     j4 = input[0];
     j5 = input[1];
@@ -157,7 +218,7 @@ inline void ChaCha20Aligned::Keystream(std::span<std::byte> output) noexcept
     }
 }
 
-inline void ChaCha20Aligned::Crypt(std::span<const std::byte> in_bytes, std::span<std::byte> out_bytes) noexcept
+void ChaCha20Aligned::Crypt(std::span<const std::byte> in_bytes, std::span<std::byte> out_bytes) noexcept
 {
     assert(in_bytes.size() == out_bytes.size());
     const std::byte* m = in_bytes.data();
@@ -165,10 +226,29 @@ inline void ChaCha20Aligned::Crypt(std::span<const std::byte> in_bytes, std::spa
     size_t blocks = out_bytes.size() / BLOCKLEN;
     assert(blocks * BLOCKLEN == out_bytes.size());
 
+    if (!blocks) return;
+
+#if defined(ENABLE_AVX2) && defined(HAVE_GETCPUID)
+    if (blocks >= 2 && HaveAVX2()) {
+        while (blocks >= 2) {
+            const size_t done = chacha20_avx2::Crypt(input, m, c, blocks);
+            if (done == 0) {
+                Crypt(std::span{m, BLOCKLEN}, std::span{c, BLOCKLEN});
+                m += BLOCKLEN;
+                c += BLOCKLEN;
+                blocks -= 1;
+            } else {
+                m += done * BLOCKLEN;
+                c += done * BLOCKLEN;
+                blocks -= done;
+            }
+        }
+        if (!blocks) return;
+    }
+#endif
+
     uint32_t x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;
     uint32_t j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15;
-
-    if (!blocks) return;
 
     j4 = input[0];
     j5 = input[1];
