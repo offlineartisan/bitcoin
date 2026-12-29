@@ -849,6 +849,112 @@ BOOST_AUTO_TEST_CASE(chacha20_midblock)
     BOOST_CHECK(std::ranges::equal(std::span{block}.last(52), b3));
 }
 
+BOOST_AUTO_TEST_CASE(chacha20_multiblock)
+{
+    const auto key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"_hex;
+
+    auto verify_case = [&](ChaCha20::Nonce96 nonce, uint32_t counter, size_t blocks) {
+        const size_t nbytes = blocks * ChaCha20Aligned::BLOCKLEN;
+        std::vector<std::byte> ref_ks(nbytes + 2 * ChaCha20Aligned::BLOCKLEN);
+        {
+            ChaCha20Aligned ref{key};
+            ref.Seek(nonce, counter);
+            for (size_t b = 0; b < blocks + 2; ++b) {
+                ref.Keystream(std::span{ref_ks}.subspan(b * ChaCha20Aligned::BLOCKLEN, ChaCha20Aligned::BLOCKLEN));
+            }
+        }
+
+        std::vector<std::byte> plain(nbytes + 2 * ChaCha20Aligned::BLOCKLEN);
+        for (size_t i = 0; i < plain.size(); ++i) {
+            plain[i] = std::byte{static_cast<uint8_t>((i * 131U + 17U) & 0xffU)};
+        }
+
+        std::vector<std::byte> ref_ct(plain.size());
+        for (size_t i = 0; i < plain.size(); ++i) {
+            ref_ct[i] = plain[i] ^ ref_ks[i];
+        }
+
+        // ChaCha20Aligned::Keystream + 2-block continuation to verify updated counter/nonce state.
+        std::vector<std::byte> ks(plain.size());
+        {
+            ChaCha20Aligned c{key};
+            c.Seek(nonce, counter);
+            c.Keystream(std::span{ks}.first(nbytes));
+            c.Keystream(std::span{ks}.subspan(nbytes));
+        }
+        BOOST_CHECK(ks == ref_ks);
+
+        // ChaCha20Aligned::Crypt out-of-place + continuation.
+        std::vector<std::byte> ct(plain.size());
+        {
+            ChaCha20Aligned c{key};
+            c.Seek(nonce, counter);
+            c.Crypt(std::span{plain}.first(nbytes), std::span{ct}.first(nbytes));
+            c.Crypt(std::span{plain}.subspan(nbytes), std::span{ct}.subspan(nbytes));
+        }
+        BOOST_CHECK(ct == ref_ct);
+
+        // ChaCha20Aligned::Crypt in-place + continuation.
+        std::vector<std::byte> inplace = plain;
+        {
+            ChaCha20Aligned c{key};
+            c.Seek(nonce, counter);
+            c.Crypt(std::span{inplace}.first(nbytes), std::span{inplace}.first(nbytes));
+            c.Crypt(std::span{inplace}.subspan(nbytes), std::span{inplace}.subspan(nbytes));
+        }
+        BOOST_CHECK(inplace == ref_ct);
+    };
+
+    // Exercise every block count 0..33 (scalar tail, 2/4/6-block horizontal, 8-block vertical, combinations).
+    for (size_t blocks = 0; blocks <= 33; ++blocks) {
+        verify_case({0x01020304U, 0x05060708090a0b0cULL}, static_cast<uint32_t>(blocks), blocks);
+    }
+
+    // Exercise 32-bit block counter wraparound (carrying into nonce.first, including nonce.first overflow).
+    for (uint32_t nonce_first : {0x12345678U, 0xffffffffU}) {
+        for (uint32_t counter : {0xfffffff5U, 0xfffffff7U, 0xfffffff8U, 0xfffffff9U,
+                                 0xfffffffaU, 0xfffffffbU, 0xfffffffcU, 0xfffffffdU,
+                                 0xfffffffeU, 0xffffffffU}) {
+            for (size_t blocks : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5},
+                                  size_t{6}, size_t{7}, size_t{8}, size_t{9}, size_t{16}, size_t{20}}) {
+                verify_case({nonce_first, 0xdeadbeefcafebabeULL}, counter, blocks);
+            }
+        }
+    }
+
+    // Exercise unaligned pointer offsets through ChaCha20 (non-multiple-of-32 spans, in-place and out-of-place).
+    for (size_t offset : {size_t{1}, size_t{7}, size_t{13}, size_t{31}}) {
+        const size_t total = 20 * ChaCha20Aligned::BLOCKLEN + 19;
+        std::vector<std::byte> ref_ks(total);
+        {
+            ChaCha20 ref{key};
+            ref.Seek({0xabcdef01U, 0x0123456789abcdefULL}, 0xfffffff9U);
+            for (size_t i = 0; i < total; ++i) {
+                ref.Keystream(std::span{ref_ks}.subspan(i, 1));
+            }
+        }
+        std::vector<std::byte> buf(offset + total);
+        for (size_t i = 0; i < total; ++i) {
+            buf[offset + i] = std::byte{static_cast<uint8_t>((i * 37U + 5U) & 0xffU)};
+        }
+        std::vector<std::byte> out(offset + total);
+        {
+            ChaCha20 c{key};
+            c.Seek({0xabcdef01U, 0x0123456789abcdefULL}, 0xfffffff9U);
+            c.Crypt(std::span{buf}.subspan(offset, total), std::span{out}.subspan(offset, total));
+        }
+        for (size_t i = 0; i < total; ++i) {
+            BOOST_CHECK(out[offset + i] == (buf[offset + i] ^ ref_ks[i]));
+        }
+        {
+            ChaCha20 c{key};
+            c.Seek({0xabcdef01U, 0x0123456789abcdefULL}, 0xfffffff9U);
+            c.Crypt(std::span{buf}.subspan(offset, total), std::span{buf}.subspan(offset, total));
+        }
+        BOOST_CHECK(std::ranges::equal(std::span{buf}.subspan(offset, total), std::span{out}.subspan(offset, total)));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(poly1305_testvector)
 {
     // RFC 7539, section 2.5.2.
